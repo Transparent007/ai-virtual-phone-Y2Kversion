@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ProxyAgent, type Dispatcher } from "undici";
+import { buildApimartImagePayload, buildImageTaskUrl, readImageTaskId, readImageTaskState } from "../../../lib/image-task-protocol";
 
 export const maxDuration = 120;
 
 type ImageGenerationRequest = {
+  taskId?: string;
   apiKey?: string;
   baseUrl?: string;
   model?: string;
@@ -107,8 +109,8 @@ async function externalFetch(url: string, init: RequestInit): Promise<Response> 
     : fetch(url, init);
 }
 
-async function fetchImageUrl(url: string): Promise<{ b64: string; mimeType: string }> {
-  const res = await externalFetch(url, { method: "GET" });
+async function fetchImageUrl(url: string, signal?: AbortSignal): Promise<{ b64: string; mimeType: string }> {
+  const res = await externalFetch(url, { method: "GET", signal });
   if (!res.ok) {
     const err = await res.text().catch(() => "");
     throw new Error(`图片 URL 下载失败 ${res.status}: ${err.slice(0, 160)}`);
@@ -130,14 +132,31 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
 
     if (!apiKey) return { status: 400, body: { error: "缺少 API Key" } };
     if (!baseUrl) return { status: 400, body: { error: "缺少 Base URL" } };
+    if (input.taskId !== undefined) {
+      if (typeof input.taskId !== "string" || !/^task[-_][A-Za-z0-9_-]+$/.test(input.taskId)) {
+        return { status: 400, body: { error: "生图任务 ID 无效" } };
+      }
+      const signal = AbortSignal.timeout(25_000);
+      const task = await externalFetch(buildImageTaskUrl(baseUrl, input.taskId), {
+        method: "GET", headers: { Authorization: `Bearer ${apiKey}` }, signal,
+      });
+      if (!task.ok) return { status: 502, body: { error: `生图任务查询错误 ${task.status}: ${(await task.text()).slice(0, 400)}` } };
+      const state = readImageTaskState(await task.json());
+      if (state.pending) return { status: 202, body: { pending: true } };
+      return { status: 200, body: { ...await fetchImageUrl(state.url, signal), revisedPrompt: state.revisedPrompt } };
+    }
     if (!model) return { status: 400, body: { error: "缺少模型名" } };
     if (!prompt) return { status: 400, body: { error: "缺少提示词" } };
 
-    const url = buildImageUrl(baseUrl, hasReference ? "edits" : "generations");
+    const apimartPayload = buildApimartImagePayload(baseUrl, model, prompt, input.size, references);
+    const url = buildImageUrl(baseUrl, hasReference && !apimartPayload ? "edits" : "generations");
     const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}` };
     let body: BodyInit;
 
-    if (hasReference) {
+    if (apimartPayload) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(apimartPayload);
+    } else if (hasReference) {
       const form = new FormData();
       form.set("model", model);
       form.set("prompt", prompt);
@@ -180,6 +199,8 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
     }
 
     const json = await res.json();
+    const taskId = readImageTaskId(json);
+    if (taskId) return { status: 202, body: { taskId } };
     const extracted = extractFromObject(json);
     if (!extracted) {
       return { status: 502, body: { error: `生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(json || {})).slice(0, 200)}` } };
