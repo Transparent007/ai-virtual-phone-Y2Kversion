@@ -17,6 +17,7 @@ import {
     generateImageFromConfiguredApi,
 } from "@/lib/image-generation-service";
 import { Alert } from "@/components/ui/feedback";
+import { apimartImageUsesRatioSize } from "@/lib/image-task-protocol";
 import { Input, Select, Textarea, Toggle } from "@/components/ui/form";
 
 const SIZE_OPTIONS = ["auto", "1024x1024", "1024x1536", "1536x1024"];
@@ -59,6 +60,7 @@ export function ImageGenerationSettings() {
     const [characters, setCharacters] = useState<Character[]>([]);
     const [referencePreviews, setReferencePreviews] = useState<Record<string, string>>({});
     const [models, setModels] = useState<string[]>([]);
+    const [showAllModels, setShowAllModels] = useState(false);
     const [isFetchingModels, setIsFetchingModels] = useState(false);
     const [isTesting, setIsTesting] = useState(false);
     const [status, setStatus] = useState<Status | null>(null);
@@ -129,6 +131,7 @@ export function ImageGenerationSettings() {
     }, [persist, settings]);
 
     const likelyModels = useMemo(() => filterLikelyImageModels(models), [models]);
+    const displayedModels = showAllModels ? models : likelyModels;
 
     const fetchModels = async () => {
         setStatus(null);
@@ -261,9 +264,9 @@ export function ImageGenerationSettings() {
                                 value={settings.model}
                                 onChange={(event) => updateSettings({ model: event.target.value })}
                                 placeholder="gpt-image-2 / image2 / chatgpt-image-latest"
-                                className={likelyModels.length > 0 ? "w-full pr-9" : "w-full"}
+                                className={displayedModels.length > 0 ? "w-full pr-9" : "w-full"}
                             />
-                            {likelyModels.length > 0 && (
+                            {displayedModels.length > 0 && (
                                 <>
                                     <ChevronDown size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 opacity-60" />
                                     <select
@@ -275,7 +278,7 @@ export function ImageGenerationSettings() {
                                         className="absolute inset-y-0 right-0 w-10 cursor-pointer opacity-0"
                                     >
                                         <option value="">选择拉取到的模型...</option>
-                                        {likelyModels.map(model => <option key={model} value={model}>{model}</option>)}
+                                        {displayedModels.map(model => <option key={model} value={model}>{model}</option>)}
                                     </select>
                                 </>
                             )}
@@ -290,6 +293,16 @@ export function ImageGenerationSettings() {
                             {isFetchingModels ? "拉取中" : "拉取模型"}
                         </button>
                     </div>
+                    {models.length > likelyModels.length && (
+                        <button
+                            type="button"
+                            aria-pressed={showAllModels}
+                            onClick={() => setShowAllModels(value => !value)}
+                            className="menu-desc ml-1 self-start text-left underline"
+                        >
+                            {showAllModels ? `仅显示可能的生图模型（${likelyModels.length}）` : `显示全部模型（${models.length}）`}
+                        </button>
+                    )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -298,6 +311,9 @@ export function ImageGenerationSettings() {
                         <Select value={settings.size} onChange={(event) => applySize(event.target.value)}>
                             {SIZE_OPTIONS.map(option => <option key={option} value={option}>{option}</option>)}
                         </Select>
+                        {apimartImageUsesRatioSize(settings.baseUrl, settings.model) && (
+                            <p className="menu-desc ml-1 opacity-70">Seedream 自动按所选比例和模型支持的分辨率出图；4.5 / 5.0 Lite 最低 2K。</p>
+                        )}
                     </div>
                     <div className="flex flex-col gap-1">
                         <label className="menu-desc ml-1">质量</label>
