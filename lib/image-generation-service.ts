@@ -2,7 +2,8 @@ import type { ImageGenerationSettings } from "./settings-types";
 import { loadImageGenerationSettings } from "./settings-storage";
 import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { storeMediaBlob } from "./media-cache-storage";
-import { throwIfAborted } from "./abort-utils";
+import { abortableDelay, throwIfAborted } from "./abort-utils";
+import { buildApimartImagePayload, buildImageTaskUrl, isApimartImageApi, readImageTaskId, readImageTaskState } from "./image-task-protocol";
 
 export type ImageGenerationResult = {
   mediaRef: string;
@@ -38,6 +39,8 @@ const IMAGE_MODEL_HINTS = [
   "qwen-image",
   "kolors",
   "wan",
+  "seedream",
+  "banana",
 ];
 
 function mergePrompt(description: string, extraPrompt: string): string {
@@ -226,7 +229,53 @@ async function fetchImageUrlAsBase64(url: string, signal?: AbortSignal): Promise
   return { b64: cleaned.b64, mimeType: cleaned.mimeType || blob.type || "image/png" };
 }
 
-async function parseImageGenerationResponse(res: Response, signal?: AbortSignal): Promise<ImageGenerationApiResponse> {
+async function pollImageTask(settings: ImageGenerationSettings, taskId: string, signal?: AbortSignal): Promise<ImageGenerationApiResponse> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(onAbort, 600_000);
+  try {
+    for (;;) {
+      await abortableDelay(5000, controller.signal);
+      if (settings.requestMode === "direct") {
+        const response = await fetch(buildImageTaskUrl(settings.baseUrl, taskId), {
+          method: "GET",
+          headers: { Authorization: `Bearer ${settings.apiKey}` },
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`生图任务查询错误 ${response.status}: ${(await response.text()).slice(0, 400)}`);
+        const state = readImageTaskState(await response.json());
+        if (state.pending) continue;
+        const downloaded = await fetchImageUrlAsBase64(state.url, controller.signal);
+        return { ...downloaded, revisedPrompt: state.revisedPrompt };
+      }
+      // Server mode uses short, separate status requests, not one long-lived
+      // serverless function or another billable image submission.
+      const response = await fetch("/api/image-generation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({ apiKey: settings.apiKey, baseUrl: settings.baseUrl, taskId }),
+      });
+      const data = await response.json() as { pending?: boolean; error?: string; b64?: string; mimeType?: string; revisedPrompt?: string };
+      if (!response.ok || data.error) throw new Error(data.error || `生图任务查询错误 ${response.status}`);
+      if (data.pending) continue;
+      if (!data.b64) throw new Error("生图任务已完成，但未返回图片");
+      return { b64: data.b64, mimeType: data.mimeType, revisedPrompt: data.revisedPrompt };
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    const message = controller.signal.aborted ? "等待生图任务超时（600 秒）" : error instanceof Error ? error.message : String(error);
+    // No automatic POST retry after the task has been accepted.
+    throw new Error(`${message}（任务 ID: ${taskId}，请先查看 APIMart 任务记录，避免重复计费）`);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+async function parseImageGenerationResponse(res: Response, settings: ImageGenerationSettings, signal?: AbortSignal, onTask?: (taskId: string) => Promise<ImageGenerationApiResponse>): Promise<ImageGenerationApiResponse> {
   throwIfAborted(signal);
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
   if (!res.ok) {
@@ -244,6 +293,8 @@ async function parseImageGenerationResponse(res: Response, signal?: AbortSignal)
 
   const json = await res.json();
   throwIfAborted(signal);
+  const taskId = readImageTaskId(json);
+  if (taskId) return onTask ? onTask(taskId) : pollImageTask(settings, taskId, signal);
   const extracted = extractFromObject(json);
   if (!extracted) {
     throw new Error(`生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(json || {})).slice(0, 200)}`);
@@ -323,12 +374,16 @@ async function generateImageDirect(params: {
   throwIfAborted(signal);
   const references = params.referenceImageDataUrls?.length ? params.referenceImageDataUrls : referenceImageDataUrl ? [referenceImageDataUrl] : [];
   const hasReference = references.length > 0;
-  const url = buildImageUrl(proxyBaseUrl || settings.baseUrl, hasReference ? "edits" : "generations");
+  const apimartPayload = buildApimartImagePayload(settings.baseUrl, settings.model, prompt, settings.size, references);
+  const url = buildImageUrl(proxyBaseUrl || settings.baseUrl, hasReference && !apimartPayload ? "edits" : "generations");
   const headers: Record<string, string> = { Authorization: `Bearer ${settings.apiKey}` };
   if (proxyBaseUrl) headers["x-upstream-base-url"] = normalizeBaseUrl(settings.baseUrl);
   let body: BodyInit;
 
-  if (hasReference) {
+  if (apimartPayload) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(apimartPayload);
+  } else if (hasReference) {
     const form = new FormData();
     form.set("model", settings.model);
     form.set("prompt", prompt);
@@ -356,13 +411,21 @@ async function generateImageDirect(params: {
   const onOuterAbort = () => controller.abort();
   if (signal) signal.addEventListener("abort", onOuterAbort, { once: true });
   const totalTimer = setTimeout(() => controller.abort(), 360_000);
+  let receivedResponse = false;
   try {
-    return await parseImageGenerationResponse(await fetch(url, { method: "POST", headers, body, signal: controller.signal }), signal);
+    const response = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
+    receivedResponse = true;
+    return await parseImageGenerationResponse(response, settings, controller.signal, taskId => {
+      // Polling has its own deadline, separate from the submission request.
+      clearTimeout(totalTimer);
+      return pollImageTask(settings, taskId, signal);
+    });
   } catch (error) {
     if (controller.signal.aborted && !signal?.aborted) {
       throw new Error(proxyBaseUrl ? "生图代理超时（360 秒未返回）" : "生图请求超时（360 秒未返回）");
     }
     if (error instanceof TypeError) {
+      if (receivedResponse) throw new Error("生图响应或图片下载失败，请先查看任务记录，避免重复计费。");
       throw new Error(proxyBaseUrl ? "生图代理连接失败" : "浏览器直连失败：该 API 可能未允许跨域请求。");
     }
     throw error;
@@ -400,6 +463,9 @@ async function generateImageViaServerOrProxy(params: {
       throw error;
     }
   }
+  // Avoid a speculative billable browser submission when the provider is known
+  // to use async jobs and the user has selected server forwarding.
+  if (isApimartImageApi(params.settings.baseUrl)) return generateImageViaServer(params);
   const baseUrlKey = normalizeBaseUrl(params.settings.baseUrl);
   if (!directCorsFailedBaseUrls.has(baseUrlKey)) {
     try {
@@ -451,7 +517,7 @@ async function generateImageViaServer(params: {
     });
     throwIfAborted(signal);
 
-    type ServerImagePayload = { httpStatus?: number; b64?: string; mimeType?: string; revisedPrompt?: string; error?: string };
+    type ServerImagePayload = { httpStatus?: number; taskId?: string; b64?: string; mimeType?: string; revisedPrompt?: string; error?: string };
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
     let data: ServerImagePayload;
     if (contentType.includes("text/plain")) {
@@ -488,17 +554,19 @@ async function generateImageViaServer(params: {
         throw new Error("生图请求失败（流式结果解析出错）");
       }
       throwIfAborted(signal);
-      if (data.error || !data.b64) {
+      if (data.error || (!data.b64 && !data.taskId)) {
         throw new Error(data.error || `生图请求失败 ${data.httpStatus ?? res.status}`);
       }
     } else {
       // 非流式回退(旧服务端等)
       data = await res.json().catch(() => ({})) as ServerImagePayload;
       throwIfAborted(signal);
-      if (!res.ok || data.error || !data.b64) {
+      if (!res.ok || data.error || (!data.b64 && !data.taskId)) {
         throw new Error(data.error || `生图请求失败 ${res.status}`);
       }
     }
+    if (data.taskId) return await pollImageTask(settings, data.taskId, signal);
+    if (!data.b64) throw new Error("生图未返回图片");
     return { b64: data.b64, mimeType: data.mimeType, revisedPrompt: data.revisedPrompt };
   } finally {
     clearTimeout(totalTimer);
